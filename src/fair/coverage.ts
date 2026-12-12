@@ -8,13 +8,15 @@ export function tagCoverage(registry: Registry, hall: string, tag: string, date:
   key(tag);
   value(date, 0, maxTime, "coverage date");
   value(max, 1, 200, "tag coverage limit");
-  const available = Array.from(new Set(registry.all("ingredient").filter(row => row.entry.tags.includes(tag)).map(row => row.entry.batch))).sort();
+  const available = Array.from(new Set(registry.all("ingredient").filter(row => row.entry.tags.includes(tag)
+    && (registry.hallsOf(row.sources).size === 0 || registry.hallsOf(row.sources).has(hall)))
+    .map(row => row.entry.batch))).sort();
   const candidates = new Set(available);
   const incidents = [];
   const reports = [];
   const totals = { matched: available.length, confirmed: 0, waiting: 0, grams: 0, portions: 0 };
   for (const batch of available) {
-    const declaration = batchIdentity(registry, batch);
+    const declaration = batchIdentity(registry, batch, hall);
     if (!declaration.ok) incidents.push({ batch, reason: declaration.reason, evidence: declaration.other });
   }
   for (const { entry } of registry.all("stall")) {

@@ -25,6 +25,7 @@ type Conflict = { identity: string; versions: Tagged[] };
 export class Registry {
   private readonly own = new Map<string, Tagged>();
   private readonly sorted = new Map<Kind, Tagged[]>();
+  private readonly rollHalls = new Map<number, Set<string>>();
   constructor(
     readonly originals: Map<number, { raw: Buffer; format: Roll }>,
     readonly rejected: Issue[],
@@ -40,6 +41,17 @@ export class Registry {
       this.sorted.set(row.entry.type, group);
     }
     for (const rows of this.sorted.values()) rows.sort((a, b) => a.entry.id.localeCompare(b.entry.id, "en"));
+    const halls = new Map<string, string>();
+    for (const { entry } of accepted) if (entry.type === "stall") halls.set(entry.id, entry.hall);
+    for (const { entry, sources } of accepted) {
+      const hall = entry.type === "stall" ? entry.hall : "stall" in entry ? halls.get(entry.stall) : undefined;
+      if (hall === undefined) continue;
+      for (const source of sources) {
+        const group = this.rollHalls.get(source.roll) ?? new Set<string>();
+        group.add(hall);
+        this.rollHalls.set(source.roll, group);
+      }
+    }
   }
 
   get<K extends Kind>(kind: K, id: string) {
@@ -48,6 +60,14 @@ export class Registry {
 
   all<K extends Kind>(kind: K) {
     return (this.sorted.get(kind) ?? []) as Tagged<Extract<Entry, { type: K }>>[];
+  }
+
+  // Halls that the physical rolls behind these citations were recorded for.
+  // A roll with no stall connection has no hall and stays unassigned.
+  hallsOf(refs: Citation[]) {
+    const found = new Set<string>();
+    for (const ref of refs) for (const hall of this.rollHalls.get(ref.roll) ?? []) found.add(hall);
+    return found;
   }
 
   material(reference: Citation) {
@@ -82,11 +102,48 @@ function variants(items: Item[]) {
   return { accepted, conflicts: conflicts.sort((a, b) => a.identity.localeCompare(b.identity, "en")) };
 }
 
+type Arrival = { raw: Buffer; format: Roll; position: number };
+type Copy = { raw: Buffer; format: Roll; positions: number[] };
+
+function prefixOf(short: Buffer, long: Buffer) {
+  return short.length <= long.length && long.subarray(0, short.length).equals(short);
+}
+
+// Decide how same-numbered files relate physically. A truncated sample keeps the
+// bytes of the roll it was cut from, so it is the same physical copy. Files that
+// are not prefixes of one another are different originals and cannot share an id.
+function chooseCopy(arrivals: Arrival[]) {
+  const unique: Copy[] = [];
+  const byDigest = new Map<string, Copy>();
+  for (const row of arrivals) {
+    const known = byDigest.get(row.format.fingerprint);
+    if (known) known.positions.push(row.position);
+    else {
+      const copy = { raw: row.raw, format: row.format, positions: [row.position] };
+      byDigest.set(row.format.fingerprint, copy);
+      unique.push(copy);
+    }
+  }
+  const maximal = unique.filter(copy => !unique.some(other =>
+    other !== copy && other.raw.length > copy.raw.length && prefixOf(copy.raw, other.raw)));
+  // More than one maximal original means genuinely different files reused the
+  // same roll number. Keep rejecting all of them rather than picking a winner.
+  if (maximal.length !== 1) return { conflict: true as const };
+  const canonical = maximal[0];
+  const same = unique.filter(copy => copy === canonical || prefixOf(copy.raw, canonical.raw));
+  return {
+    conflict: false as const,
+    canonical,
+    copies: same.reduce((count, copy) => count + copy.positions.length, 0) - 1,
+    rejected: unique.filter(copy => !same.includes(copy)).flatMap(copy => copy.positions),
+  };
+}
+
 export function ingest(contents: readonly Buffer[]) {
   if (!contents.length || contents.length > FILE_CAP) throw new RangeError("invalid number of roll files");
   const bytes = contents.reduce((sum, row) => sum + row.length, 0);
   if (bytes > GROUP_CAP) throw new RangeError("roll files exceed intake allowance");
-  const incoming = new Map<number, { raw: Buffer; format: Roll; position: number }[]>();
+  const incoming = new Map<number, Arrival[]>();
   const rejected: Issue[] = [];
   for (const [position, raw] of contents.entries()) {
     try {
@@ -103,14 +160,17 @@ export function ingest(contents: readonly Buffer[]) {
   const duplicates = new Map<number, number>();
   const documents = [];
   for (const [id, arrivals] of Array.from(incoming).sort(([a], [b]) => a - b)) {
-    const seed = arrivals[0];
-    if (arrivals.some(x => x.format.fingerprint !== seed.format.fingerprint)) {
+    const choice = chooseCopy(arrivals);
+    if (choice.conflict) {
       for (const { position } of arrivals) rejected.push({ position, roll: id, reason: "different originals have the same roll number" });
       continue;
     }
-    originals.set(id, { raw: seed.raw, format: seed.format });
-    duplicates.set(id, arrivals.length - 1);
-    documents.push(...seed.format.records);
+    for (const position of choice.rejected) {
+      rejected.push({ position, roll: id, reason: "different originals have the same roll number" });
+    }
+    originals.set(id, { raw: choice.canonical.raw, format: choice.canonical.format });
+    duplicates.set(id, choice.copies);
+    documents.push(...choice.canonical.format.records);
   }
   const { accepted, conflicts } = variants(documents);
   return new Registry(originals, rejected.sort((a, b) => a.position - b.position), duplicates, conflicts, bytes, accepted);

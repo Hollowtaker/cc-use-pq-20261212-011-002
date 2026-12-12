@@ -19,17 +19,25 @@ export function checkStallStock(registry: Registry, stall: Stall, date: number) 
   const declaration = (batch: string) => {
     let state = declared.get(batch);
     if (!state) {
-      state = batchIdentity(registry, batch);
+      state = batchIdentity(registry, batch, stall.hall);
       declared.set(batch, state);
     }
     return state;
   };
   const history = registry.all("claim").filter(row => row.entry.at <= date).sort(ordered);
-  const issued = new Map<string, number>();
+  const issued = new Map<string, Map<string, number>>();
   for (const { entry: claim, sources } of history) {
     const host = registry.get("stall", claim.stall)?.entry;
     const obtain = declaration(claim.batch);
-    const already = issued.get(claim.batch) ?? 0;
+    // A declaration carried on the stall rolls of one area is that area's own
+    // supply; only its own claims draw it down. A declaration with no area
+    // origin is a shared supplier record and every area's claims draw the same
+    // balance, so no name can be used to borrow another area's qualification.
+    const scoped = obtain.ok && registry.hallsOf(obtain.evidence).size > 0;
+    const consume = !scoped || host?.hall === stall.hall;
+    const ledger = issued.get(claim.batch) ?? new Map<string, number>();
+    const key = obtain.ok ? obtain.material.id + "\0" + obtain.material.vendor : "";
+    const already = ledger.get(key) ?? 0;
     const reason = !host ? "stall has no registration"
       : claim.at >= host.close ? "claim after stall closes"
       : !obtain.ok ? obtain.reason
@@ -40,7 +48,10 @@ export function checkStallStock(registry: Registry, stall: Stall, date: number) 
       if (claim.stall === stall.id) rejected.push({ id: claim.id, reason, evidence });
       continue;
     }
-    issued.set(claim.batch, already + claim.weight);
+    if (consume) {
+      ledger.set(key, already + claim.weight);
+      issued.set(claim.batch, ledger);
+    }
     if (claim.stall !== stall.id) continue;
     const previous = stock.get(claim.batch) ?? { filed: 0, used: 0, sources: [] };
     previous.filed += claim.weight;

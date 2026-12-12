@@ -10,12 +10,13 @@ import { clearanceProfile, contestedSummary, inspectorLog, recipientHistory, ven
 import { batchAccount, investigateOrder, lotConflicts } from "../src/fair/reconcile.js";
 import { stallCalendar, tagCoverage } from "../src/fair/coverage.js";
 import { evaluateRecovered } from "../src/receiving/restoration.js";
+import { check, issue } from "../src/handoff/certificate.js";
 
 const name = "PAVILION";
 const date = 250;
 
-function serve(registry = ingest(rolls()), moment = date) {
-  const plan = pickup(registry, name, moment);
+function serve(registry = ingest(rolls()), moment = date, stall = name) {
+  const plan = pickup(registry, stall, moment);
   assert.ok(plan.present);
   return plan;
 }
@@ -181,4 +182,114 @@ test("calendar and metadata views avoid confusing an unconfirmed label with deli
   assert.equal(tagCoverage(registry, "HALL", "SESAME", date, 3).totals.confirmed, 0);
   const different = ingest([...raw, encode(9, 1, [{ ...f.grain, product: "OTHER" }])]);
   assert.equal(contestedSummary(different, "BATCH", 3).count, 1);
+});
+
+// A truncated sample keeps an original's bytes, so it is the same physical
+// copy. Order and repeated delivery must not change the roll identity or the
+// remaining amounts.
+test("a truncated sample of a roll is the same physical copy wherever it appears in the group", () => {
+  const raw = rolls();
+  const cut = raw[1].subarray(0, -4);
+  const orders = [
+    [raw[0], raw[1], raw[2]],
+    [raw[0], cut, raw[1], raw[2]],
+    [raw[2], raw[1], cut, raw[0]],
+    [cut, raw[2], raw[1], raw[0], raw[1]],
+  ];
+  const baseline = serve(ingest(orders[0]!));
+  for (const group of orders) {
+    const registry = ingest(group);
+    assert.deepEqual([...registry.originals.keys()].sort(), [1, 2, 3]);
+    assert.equal(registry.rejected.length, 0);
+    const plan = serve(registry);
+    assert.deepEqual(plan.stock.inventory.map(x => [x.filed, x.used]), [[2000, 1200]]);
+    assert.equal(plan.stock.remainingPortions, baseline.stock.remainingPortions);
+    assert.deepEqual(plan.pickups.map(x => [x.id, x.state, x.weight]), [["MOVE-1", "cleared", 1200]]);
+  }
+});
+
+test("same-number files that are not the same physical copy are still refused", () => {
+  const f = tasting();
+  const competing = encode(1, 2, [f.stall, { ...f.grain, vendor: "OTHER" }]);
+  const mixed = ingest([competing, ...rolls()]);
+  assert.equal(mixed.get("ingredient", "GRAIN"), undefined);
+  assert.ok(mixed.rejected.every(x => x.roll === 1));
+});
+
+function twin(hall: string, id: string, base: number, supply: number, claimed: number, servings = 24) {
+  const f = tasting();
+  const stall = { ...f.stall, id: id + "-STALL", hall };
+  const grain = { ...f.grain, id: id + "-GRAIN", batch: "SHARED", weight: supply };
+  const claim = { ...f.claim, id: id + "-CLAIM", stall: stall.id, batch: "SHARED", at: 80, weight: claimed };
+  const screening = { ...f.inspection, id: id + "-INSP", stall: stall.id, batch: "SHARED", at: 90 };
+  const allocation = { ...f.allocation, id: id + "-TRAY", stall: stall.id, batch: "SHARED", at: 140, servings };
+  const delivery = { ...f.delivery, id: id + "-MOVE", stall: stall.id, batch: "SHARED", at: 195,
+    lots: [allocation.id], recipient: "R-" + id };
+  return [encode(base, 1, [stall, grain]), encode(base + 1, 2, [claim, screening]),
+    encode(base + 2, 1, [allocation, delivery])];
+}
+
+test("two areas with the same batch name keep independent supply, review and handoffs", () => {
+  const registry = ingest([...twin("HALL-A", "A", 1, 2000, 2000, 24), ...twin("HALL-B", "B", 11, 3200, 3000, 30)]);
+  const first = serve(registry, date, "A-STALL");
+  const second = serve(registry, date, "B-STALL");
+  assert.deepEqual(first.stock.inventory.map(x => [x.filed, x.used]), [[2000, 1200]]);
+  assert.deepEqual(second.stock.inventory.map(x => [x.filed, x.used]), [[3000, 1500]]);
+  assert.deepEqual(first.pickups.map(x => [x.id, x.state, x.weight]), [["A-MOVE", "cleared", 1200]]);
+  assert.deepEqual(second.pickups.map(x => [x.id, x.state, x.weight]), [["B-MOVE", "cleared", 1500]]);
+  const account = batchAccount(registry, "SHARED", date, 10);
+  assert.deepEqual(account.areas.map(x => [x.hall, x.declared, x.filed, x.used, x.delivered]),
+    [["HALL-A", 2000, 2000, 1200, 1200], ["HALL-B", 3200, 3000, 1500, 1500]]);
+  assert.equal(account.declared, 5200);
+});
+
+test("a declaration carried on one area's rolls cannot be borrowed by name in another area", () => {
+  const f = tasting();
+  const registry = ingest([
+    encode(1, 1, [{ ...f.stall, id: "A-STALL", hall: "HALL-A" }, f.grain]),
+    encode(2, 1, [{ ...f.stall, id: "B-STALL", hall: "HALL-B" }]),
+    encode(3, 2, [{ ...f.claim, id: "B-CLAIM", stall: "B-STALL", batch: "BATCH", at: 80, weight: 2000 }]),
+  ]);
+  const owner = serve(registry, date, "A-STALL");
+  assert.equal(owner.stock.rejected.length, 0);
+  const other = serve(registry, date, "B-STALL");
+  assert.deepEqual(other.stock.inventory, []);
+  assert.deepEqual(other.stock.rejected.map(x => [x.id, x.reason]), [["B-CLAIM", "batch lacks a declaration"]]);
+});
+
+test("a declaration with no area origin stays a supplier record usable by any area", () => {
+  const f = tasting();
+  const registry = ingest([
+    encode(1, 1, [f.grain]),
+    encode(2, 1, [{ ...f.stall, id: "B-STALL", hall: "HALL-B" }]),
+    encode(3, 2, [{ ...f.claim, id: "B-CLAIM", stall: "B-STALL", batch: "BATCH", at: 80, weight: 2000 }]),
+  ]);
+  const other = serve(registry, date, "B-STALL");
+  assert.deepEqual(other.stock.inventory.map(x => [x.batch, x.filed]), [["BATCH", 2000]]);
+  assert.deepEqual(other.stock.rejected, []);
+});
+
+test("a shortage in one area does not erase another area's valid intake", () => {
+  const f = tasting();
+  const registry = ingest([
+    ...twin("HALL-A", "A", 1, 1000, 1000, 10),
+    encode(11, 1, [{ ...f.stall, id: "B-STALL", hall: "HALL-B" }, { ...f.grain, id: "B-GRAIN", batch: "SHARED", weight: 2000 }]),
+    encode(12, 2, [{ ...f.claim, id: "B-CLAIM", stall: "B-STALL", batch: "SHARED", at: 80, weight: 2000 }]),
+  ]);
+  assert.deepEqual(serve(registry, date, "A-STALL").pickups.map(x => x.state), ["cleared"]);
+  assert.deepEqual(serve(registry, date, "B-STALL").stock.inventory.map(x => [x.filed, x.used]), [[2000, 0]]);
+  const account = batchAccount(registry, "SHARED", date, 10);
+  assert.deepEqual(account.areas.map(x => [x.hall, x.declared, x.filed]), [["HALL-A", 1000, 1000], ["HALL-B", 2000, 2000]]);
+});
+
+test("a receiver can only replay from material it actually holds", () => {
+  const f = tasting();
+  const raw = rolls();
+  const competing = encode(2, 1, [f.claim, f.inspection]);
+  const registry = ingest(raw);
+  const certificate = issue(registry, name, "MOVE-1", date);
+  assert.ok(certificate.ok);
+  const sample = ingest([raw[0], raw[2]]);
+  assert.equal(check(sample, certificate.certificate).ok, false);
+  assert.equal(evaluateRecovered([raw[0], raw[2], competing], raw[1], name, date, 4).accepted, false);
 });

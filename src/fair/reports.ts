@@ -16,7 +16,7 @@ export function inspectorLog(registry: Registry, inspector: string, from: number
     if (entry.inspector !== inspector || entry.at < from || entry.at >= until) continue;
     totals.reviewed++;
     const stall = registry.get("stall", entry.stall);
-    const material = batchIdentity(registry, entry.batch);
+    const material = batchIdentity(registry, entry.batch, stall?.entry.hall);
     const independent = stall && material.ok && stall.entry.organizer !== inspector && material.material.vendor !== inspector;
     const result = independent ? reviewBatch(registry, stall.entry, material, entry.at) : null;
     if (!result) totals.outOfScope++;
@@ -95,7 +95,7 @@ export function clearanceProfile(registry: Registry, stallId: string, batch: str
   value(now, since + 1, maxTime, "review window end");
   value(limit, 1, 200, "review window result limit");
   const stall = registry.get("stall", stallId);
-  const found = batchIdentity(registry, batch);
+  const found = batchIdentity(registry, batch, stall?.entry.hall);
   if (!stall || !found.ok) return { available: false as const, reason: !stall ? "unknown stall" : "unverified batch identity" };
   const points = new Set([since, now]);
   for (const { entry } of registry.all("screening")) {

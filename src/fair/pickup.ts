@@ -24,7 +24,7 @@ export function pickup(registry: Registry, stall: string, time: number) {
     .sort((a, b) => a.entry.at - b.entry.at || a.entry.id.localeCompare(b.entry.id, "en"));
   for (const { entry: order, sources } of requests) {
     const reasons = [];
-    const identity = batchIdentity(registry, order.batch);
+    const identity = batchIdentity(registry, order.batch, settings.hall);
     const allowed = identity.ok ? reviewBatch(registry, settings, identity, order.at) : null;
     if (!allowed?.cleared) reasons.push("batch clearance missing for delivery");
     if (order.recipient === settings.organizer || (identity.ok && order.recipient === identity.material.vendor)) {
