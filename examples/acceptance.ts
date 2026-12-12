@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import { rolls } from "./fair.js";
+import { ingest } from "../src/receiving/files.js";
+import { physicalProfile } from "../src/receiving/quality.js";
+import { pickup } from "../src/fair/pickup.js";
+import { issue, check } from "../src/handoff/certificate.js";
+import { receiveShipment, planShipment } from "../src/handoff/cases.js";
+import { evaluateRecovered } from "../src/receiving/restoration.js";
+
+const raw = rolls();
+const complete = ingest(raw);
+const clean = pickup(complete, "PAVILION", 250);
+if (!clean.present) throw new Error("stall unavailable");
+assert.equal(clean.pickups[0].state, "cleared");
+assert.equal(clean.stock.inventory[0].available, 800);
+const certificate = issue(complete, "PAVILION", "MOVE-1", 250);
+assert.ok(certificate.ok);
+assert.equal(check(ingest(raw.toReversed()), certificate.certificate).ok, true);
+const cutoff = [raw[0], raw[1].subarray(0, -8), raw[2]];
+const partial = ingest(cutoff);
+const current = pickup(partial, "PAVILION", 250);
+if (!current.present) throw new Error("stall unavailable after truncation");
+assert.equal(physicalProfile(partial, 5).layout.partial, 1);
+assert.equal(current.pickups[0].state, "deferred");
+const recovery = evaluateRecovered(cutoff, raw[1], "PAVILION", 250, 9);
+assert.equal(recovery.accepted, true);
+const budget = raw.reduce((total, file) => total + file.length, 0);
+const orders = [{ stall: "PAVILION", order: "MOVE-1", recipient: "TEAM" }];
+assert.equal(receiveShipment(planShipment(complete, orders, 250, budget)).ok, true);
+assert.equal(planShipment(complete, orders, 250, budget - 1).choices[0].status, "deferred");
+console.log(JSON.stringify({ current: current.pickups[0].state, clean: clean.pickups[0].state,
+  recovery: recovery.accepted, dispatch: budget, verified: certificate.certificate.portions }));
